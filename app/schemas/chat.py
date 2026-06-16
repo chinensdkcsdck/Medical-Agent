@@ -18,3 +18,5 @@ class ChatResponse(BaseModel):
     slots: dict
     departments: list[DepartmentScore]
     trace_id: str
+    status: str = "completed"
+    missing_slots: list[str] = []

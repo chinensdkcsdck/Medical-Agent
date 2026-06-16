@@ -5,11 +5,16 @@ from typing import Any, TypedDict
 
 from app.schemas.chat import ChatRequest, ChatResponse, DepartmentScore
 from app.services.medical_rules import (
+    build_followup_question,
     build_safety_text,
     detect_intent,
+    detect_risk_flags,
+    evaluate_slot_completeness,
     extract_slots,
     score_departments,
+    slots_to_text,
 )
+from app.services.session_manager import append_turn, load_session, merge_slots, save_session
 
 try:
     from langgraph.graph import END, StateGraph
@@ -23,8 +28,12 @@ class MedicalState(TypedDict, total=False):
     user_input: str
     history: list
     intent: str
+    previous_slots: dict
+    current_slots: dict
     slots: dict
-    risk_flags: list
+    missing_slots: list[str]
+    status: str
+    risk_flags: list[str]
     department_candidates: list
     retrieved_docs: list
     tool_result: dict
@@ -40,16 +49,27 @@ def supervisor_agent(state: MedicalState) -> MedicalState:
 
 def triage_agent(state: MedicalState) -> MedicalState:
     message = state["user_input"]
-    state["slots"] = extract_slots(message)
-    state["department_candidates"] = score_departments(message)
+    current_slots = extract_slots(message)
+    merged_slots = merge_slots(state.get("previous_slots", {}), current_slots)
+    context_text = f"{slots_to_text(merged_slots)} {message}"
+    risk_flags = detect_risk_flags(context_text, merged_slots)
+    status, missing_slots = evaluate_slot_completeness(state["intent"], merged_slots, risk_flags)
+
+    state["current_slots"] = current_slots
+    state["slots"] = merged_slots
+    state["risk_flags"] = risk_flags
+    state["status"] = status
+    state["missing_slots"] = missing_slots
+    state["department_candidates"] = score_departments(context_text)
     return state
 
 
 def knowledge_agent(state: MedicalState) -> MedicalState:
+    context_text = f"{slots_to_text(state.get('slots', {}))} {state['user_input']}"
     state["retrieved_docs"] = [
         {
-            "title": "\u57fa\u7840\u5bfc\u8bca\u5b89\u5168\u63d0\u793a",
-            "content": build_safety_text(state["user_input"]),
+            "title": "基础导诊安全提示",
+            "content": build_safety_text(context_text),
         }
     ]
     return state
@@ -61,16 +81,21 @@ def response_agent(state: MedicalState) -> MedicalState:
     safety_text = docs[0]["content"] if docs else build_safety_text(state["user_input"])
 
     if intent == "appointment":
-        state["final_answer"] = "\u6211\u53ef\u4ee5\u5e2e\u4f60\u6574\u7406\u6302\u53f7\u4fe1\u606f\u3002\u8bf7\u8865\u5145\u79d1\u5ba4\u3001\u5c31\u8bca\u65e5\u671f\u548c\u65f6\u95f4\u6bb5\uff0c\u6211\u518d\u7ee7\u7eed\u786e\u8ba4\u3002"
+        state["status"] = "collecting"
+        state["final_answer"] = "我可以帮你整理挂号信息。请补充科室、就诊日期和时间段，我再继续确认。"
     elif intent == "report_explain":
-        state["final_answer"] = "\u6211\u53ef\u4ee5\u5e2e\u4f60\u89e3\u8bfb\u62a5\u544a\u3002\u8bf7\u628a\u68c0\u67e5\u7ed3\u679c\u6587\u5b57\u8d34\u7ed9\u6211\uff0c\u6211\u4f1a\u5148\u89e3\u91ca\u6307\u6807\u542b\u4e49\uff0c\u518d\u63d0\u793a\u662f\u5426\u9700\u8981\u7ed3\u5408\u533b\u751f\u5224\u65ad\u3002"
+        state["status"] = "collecting"
+        state["final_answer"] = "我可以帮你解读报告。请把检查结果文字贴给我，我会先解释指标含义，再提示是否需要结合医生判断。"
+    elif state.get("status") == "emergency":
+        state["final_answer"] = f"你描述的信息里有需要优先处理的风险信号。{safety_text}"
+    elif state.get("status") == "collecting":
+        question = build_followup_question(state.get("missing_slots", []), state.get("slots", {}))
+        state["final_answer"] = f"{question}{safety_text}"
     else:
         departments = state.get("department_candidates", [])
-        if departments:
-            top = departments[0]["name"]
-            state["final_answer"] = f"\u6839\u636e\u4f60\u7684\u63cf\u8ff0\uff0c\u5efa\u8bae\u4f18\u5148\u8003\u8651 {top}\uff0c\u540c\u65f6\u53ef\u7ed3\u5408\u75c7\u72b6\u53d8\u5316\u53c2\u8003\u5176\u4ed6\u5019\u9009\u79d1\u5ba4\u3002{safety_text}"
-        else:
-            state["final_answer"] = f"\u6211\u5148\u5e2e\u4f60\u505a\u521d\u6b65\u5bfc\u8bca\u3002\u8bf7\u8865\u5145\u75c7\u72b6\u6301\u7eed\u65f6\u95f4\u3001\u662f\u5426\u53d1\u70ed\u3001\u662f\u5426\u5455\u5410\u7b49\u4fe1\u606f\u3002{safety_text}"
+        top = departments[0]["name"] if departments else "相应专科"
+        state["status"] = "completed"
+        state["final_answer"] = f"根据你目前补充的信息，建议优先考虑 {top}，同时可结合症状变化参考其他候选科室。{safety_text}"
     return state
 
 
@@ -84,6 +109,11 @@ def _fallback_workflow(state: MedicalState) -> MedicalState:
     state = supervisor_agent(state)
     if state["intent"] == "guide_patient":
         state = triage_agent(state)
+    else:
+        state.setdefault("slots", state.get("previous_slots", {}))
+        state.setdefault("risk_flags", [])
+        state.setdefault("missing_slots", [])
+        state.setdefault("department_candidates", [])
     state = knowledge_agent(state)
     return response_agent(state)
 
@@ -113,15 +143,29 @@ GRAPH = _build_graph()
 
 
 def run_medical_workflow(req: ChatRequest) -> ChatResponse:
+    session = load_session(req.session_id)
     initial_state: MedicalState = {
         "session_id": req.session_id,
         "user_input": req.message,
-        "history": [],
-        "slots": {},
-        "department_candidates": [],
+        "history": session.get("turns", []),
+        "previous_slots": session.get("slots", {}),
+        "slots": session.get("slots", {}),
+        "department_candidates": session.get("department_candidates", []),
         "retrieved_docs": [],
+        "missing_slots": [],
+        "risk_flags": session.get("risk_flags", []),
+        "status": session.get("status", "collecting"),
     }
     state = GRAPH.invoke(initial_state) if GRAPH is not None else _fallback_workflow(initial_state)
+
+    append_turn(session, "user", req.message)
+    append_turn(session, "assistant", state["final_answer"])
+    session["slots"] = state.get("slots", {})
+    session["intent"] = state.get("intent", "guide_patient")
+    session["risk_flags"] = state.get("risk_flags", [])
+    session["department_candidates"] = state.get("department_candidates", [])
+    session["status"] = state.get("status", "completed")
+    save_session(session)
 
     return ChatResponse(
         session_id=req.session_id,
@@ -130,4 +174,6 @@ def run_medical_workflow(req: ChatRequest) -> ChatResponse:
         slots=state.get("slots", {}),
         departments=[DepartmentScore(**item) for item in state.get("department_candidates", [])],
         trace_id=state["trace_id"],
+        status=state.get("status", "completed"),
+        missing_slots=state.get("missing_slots", []),
     )
